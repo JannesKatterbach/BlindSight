@@ -1,494 +1,340 @@
 """
-G-Code Generator für taktiles Bild-Display
-===========================================
-
-Dieses Modul wandelt Bilder in G-Code um, der einen 3D-Drucker steuert,
-um Schrauben in unterschiedliche Tiefen zu drehen und so ein fühlbares Bild zu erzeugen.
-
-Hauptfunktionen:
-- Bildverarbeitung (Cropping, Skalierung, Graustufen)
-- G-Code Generierung für Schrauben-Matrix
+G-Code Generator for Tactile Image Display
+Generates G-Code for screw relief printing + stores RGB color per screw for LEDs
 """
-
-import os
 import numpy as np
 from PIL import Image
-from typing import Tuple, Optional
-from enum import Enum
-
-
-class CropMode(Enum):
-    """Definiert die verschiedenen Cropping-Modi für Bilder"""
-    CENTER = "center"      # Zentriert beschneiden
-    STRETCH = "stretch"    # Strecken ohne Beschneiden
-    FIT = "fit"           # Einpassen mit schwarzen Balken
-
-
-class ImageProcessor:
-    """
-    Verarbeitet Bilder für die Schrauben-Matrix.
-    
-    Hauptaufgaben:
-    1. Bild laden und croppen
-    2. Auf Schrauben-Raster skalieren
-    3. In Graustufen umwandeln
-    4. Intensitätswerte normalisieren (0.0 bis 1.0)
-    """
-    
-    @staticmethod
-    def load_and_process_image(
-        image_path: str,
-        grid_width: int,
-        grid_height: int,
-        crop_mode: CropMode = CropMode.CENTER,
-        invert: bool = True
-    ) -> Tuple[np.ndarray, Image.Image]:
-        """
-        Lädt und verarbeitet ein Bild für die Schrauben-Matrix.
-        
-        Args:
-            image_path: Pfad zum Eingabebild
-            grid_width: Anzahl Schrauben in X-Richtung
-            grid_height: Anzahl Schrauben in Y-Richtung
-            crop_mode: Wie soll das Bild angepasst werden?
-            invert: True = Schwarz wird tief (Standard)
-            
-        Returns:
-            Tuple aus:
-            - numpy array (grid_height x grid_width) mit Werten 0.0-1.0
-            - PIL Image (verarbeitetes Schwarz-Weiß-Bild zur Vorschau)
-        """
-        if not os.path.exists(image_path):
-            raise FileNotFoundError(f"Bild nicht gefunden: {image_path}")
-        
-        # Bild laden
-        img = Image.open(image_path)
-        
-        # Aspect Ratio anpassen basierend auf Crop-Mode
-        img = ImageProcessor._apply_crop_mode(img, grid_width, grid_height, crop_mode)
-        
-        # In Graustufen konvertieren
-        img_gray = img.convert("L")
-        
-        # Auf exakte Schrauben-Anzahl skalieren
-        # LANCZOS für beste Qualität beim Verkleinern
-        img_resized = img_gray.resize((grid_width, grid_height), Image.Resampling.LANCZOS)
-        
-        # In numpy array umwandeln (0-255 -> 0.0-1.0)
-        data = np.asarray(img_resized, dtype=np.float32) / 255.0
-        
-        # Invertieren falls gewünscht (Schwarz = tief)
-        if invert:
-            data = 1.0 - data
-        
-        return data, img_resized
-    
-    @staticmethod
-    def _apply_crop_mode(
-        img: Image.Image,
-        target_width: int,
-        target_height: int,
-        mode: CropMode
-    ) -> Image.Image:
-        """
-        Wendet den gewählten Crop-Modus auf das Bild an.
-        
-        Args:
-            img: Eingabebild
-            target_width: Ziel-Breite in Pixeln (Schrauben)
-            target_height: Ziel-Höhe in Pixeln (Schrauben)
-            mode: Crop-Modus
-            
-        Returns:
-            Angepasstes Bild
-        """
-        if mode == CropMode.STRETCH:
-            # Einfach strecken - keine Änderung nötig
-            return img
-        
-        elif mode == CropMode.CENTER:
-            # Zentriert beschneiden auf Ziel-Aspect-Ratio
-            img_width, img_height = img.size
-            target_ratio = target_width / target_height
-            img_ratio = img_width / img_height
-            
-            if img_ratio > target_ratio:
-                # Bild ist zu breit -> links/rechts abschneiden
-                new_width = int(img_height * target_ratio)
-                left = (img_width - new_width) // 2
-                img = img.crop((left, 0, left + new_width, img_height))
-            else:
-                # Bild ist zu hoch -> oben/unten abschneiden
-                new_height = int(img_width / target_ratio)
-                top = (img_height - new_height) // 2
-                img = img.crop((0, top, img_width, top + new_height))
-            
-            return img
-        
-        elif mode == CropMode.FIT:
-            # Einpassen mit schwarzen Balken
-            img_width, img_height = img.size
-            target_ratio = target_width / target_height
-            img_ratio = img_width / img_height
-            
-            # Neues Bild mit schwarzem Hintergrund
-            if img_ratio > target_ratio:
-                # Horizontale Balken oben/unten
-                new_height = int(img_width / target_ratio)
-                new_img = Image.new('RGB', (img_width, new_height), (0, 0, 0))
-                offset = (new_height - img_height) // 2
-                new_img.paste(img, (0, offset))
-            else:
-                # Vertikale Balken links/rechts
-                new_width = int(img_height * target_ratio)
-                new_img = Image.new('RGB', (new_width, img_height), (0, 0, 0))
-                offset = (new_width - img_width) // 2
-                new_img.paste(img, (offset, 0))
-            
-            return new_img
-        
-        return img
-    
-    @staticmethod
-    def save_preview_image(img: Image.Image, output_path: str):
-        """
-        Speichert das verarbeitete Schwarz-Weiß-Bild als Vorschau.
-        
-        Args:
-            img: PIL Image zum Speichern
-            output_path: Zielpfad
-        """
-        img.save(output_path)
 
 
 class GCodeGenerator:
-    """
-    Generiert G-Code für die Schrauben-Matrix.
-    
-    Der G-Code steuert einen modifizierten 3D-Drucker:
-    - X/Y-Achsen: Positionierung über dem Schraubenfeld
-    - Z-Achse: Runterfahren auf Schraube (Pitch-basiert)
-    - Extruder: Dreht die Schraube
-    """
-    
-    def __init__(self, config: dict):
+    def __init__(self):
+        # Screw grid
+        self.screw_count_x = 7
+        self.screw_count_y = 7
+
+        # Position on bed
+        self.screw_spacing = 18.0
+        self.start_x = 294.0
+        self.start_y = 265.0
+
+        # Screw mechanics
+        self.screw_pitch = 5.0
+        self.max_screw_depth = 20.0
+
+        # Motor configuration
+        self.e_per_rotation = 7.54
+        self.invert_rotation = True
+
+        # Z heights
+        self.z_safe_height = 80.0
+        self.initial_screw_height = 33.0
+        self.z_pressure_offset = 3.0
+
+        # Speeds
+        self.speed_travel = 5300
+        self.speed_lower = 2500
+        self.speed_screw = 800
+
+        # Image processing
+        self.crop_mode = "center"
+        self.invert_image = True
+
+        # Data
+        self.depth_matrix = None       # float32 H×W, values 0.0–1.0
+        self.color_matrix = None       # uint8  H×W×3, RGB values 0–255
+
+    def set_parameters(self, screw_count_x, screw_count_y, screw_spacing, start_x, start_y,
+                       screw_pitch, max_screw_depth, e_per_rotation, invert_rotation,
+                       z_safe_height, initial_screw_height, z_pressure_offset,
+                       speed_travel, speed_lower, speed_screw, crop_mode, invert_image):
+        self.screw_count_x = int(screw_count_x)
+        self.screw_count_y = int(screw_count_y)
+        self.screw_spacing = float(screw_spacing)
+        self.start_x = float(start_x)
+        self.start_y = float(start_y)
+        self.screw_pitch = float(screw_pitch)
+        self.max_screw_depth = float(max_screw_depth)
+        self.e_per_rotation = float(e_per_rotation)
+        self.invert_rotation = bool(invert_rotation)
+        self.z_safe_height = float(z_safe_height)
+        self.initial_screw_height = float(initial_screw_height)
+        self.z_pressure_offset = float(z_pressure_offset)
+        self.speed_travel = int(speed_travel)
+        self.speed_lower = int(speed_lower)
+        self.speed_screw = int(speed_screw)
+        self.crop_mode = str(crop_mode)
+        self.invert_image = bool(invert_image)
+
+    def load_and_process_image(self, image_path):
+        """Load image, extract RGB color matrix and grayscale depth matrix."""
+        img_rgb = Image.open(image_path).convert('RGB')
+
+        # Crop to target size
+        if self.crop_mode == "center":
+            img_rgb = self._crop_center(img_rgb)
+        elif self.crop_mode == "stretch":
+            img_rgb = self._crop_stretch(img_rgb)
+        elif self.crop_mode == "fit":
+            img_rgb = self._crop_fit(img_rgb)
+
+        # Original colors for LEDs – always unmodified
+        self.color_matrix = np.array(img_rgb, dtype=np.uint8)
+
+        # Grayscale → depth: black = screw turns, white = skip
+        img_gray = img_rgb.convert('L')
+        img_array = np.array(img_gray, dtype=np.float32) / 255.0
+
+        if self.invert_image:
+            img_array = 1.0 - img_array
+
+        self.depth_matrix = img_array
+
+    def process_drawn_image(self, drawn_image):
+        """Process drawn image from Gradio editor."""
+        if isinstance(drawn_image, dict):
+            img_data = drawn_image.get('composite')
+            if img_data is None:
+                img_data = drawn_image.get('background')
+            if img_data is None:
+                raise ValueError("No image data in drawn image dict")
+            img = Image.fromarray(img_data.astype('uint8'))
+        elif isinstance(drawn_image, np.ndarray):
+            img = Image.fromarray(drawn_image.astype('uint8'))
+        else:
+            img = drawn_image
+
+        # Resize to screw grid (1 pixel = 1 screw); LANCZOS averages blocks properly
+        img = img.resize((self.screw_count_x, self.screw_count_y), Image.LANCZOS)
+
+        img_rgb = img.convert('RGB')
+
+        self.color_matrix = np.array(img_rgb, dtype=np.uint8)
+
+        img_gray = img.convert('L')
+        img_array = np.array(img_gray, dtype=np.float32) / 255.0
+
+        if self.invert_image:
+            img_array = 1.0 - img_array
+
+        self.depth_matrix = img_array
+
+    # ── Crop helpers ─────────────────────────────────────────────────────────
+
+    def _crop_center(self, img):
+        w, h = img.size
+        tw, th = self.screw_count_x, self.screw_count_y
+        if (w / h) > (tw / th):
+            nw = int(h * tw / th)
+            left = (w - nw) // 2
+            img = img.crop((left, 0, left + nw, h))
+        else:
+            nh = int(w * th / tw)
+            top = (h - nh) // 2
+            img = img.crop((0, top, w, top + nh))
+        return img.resize((tw, th), Image.LANCZOS)
+
+    def _crop_stretch(self, img):
+        return img.resize((self.screw_count_x, self.screw_count_y), Image.LANCZOS)
+
+    def _crop_fit(self, img):
+        w, h = img.size
+        tw, th = self.screw_count_x, self.screw_count_y
+        if (w / h) > (tw / th):
+            nw, nh = tw, int(tw * h / w)
+        else:
+            nw, nh = int(th * w / h), th
+        img = img.resize((nw, nh), Image.LANCZOS)
+        result = Image.new('RGB', (tw, th), (0, 0, 0))
+        result.paste(img, ((tw - nw) // 2, (th - nh) // 2))
+        return result
+
+    # ── G-Code generation ────────────────────────────────────────────────────
+
+    def generate_start_gcode(self):
+        lines = [
+            "; ============================================",
+            "; Tactile Image Display G-Code",
+            "; ============================================",
+            f"; Screw Grid: {self.screw_count_x} x {self.screw_count_y}",
+            f"; Initial Screw Height: {self.initial_screw_height} mm",
+            f"; Start Position: X{self.start_x} Y{self.start_y}",
+            "; ============================================",
+            "",
+            "; Initialization",
+            "M302 S0",   # Allow cold extrusion
+            "G90",       # Absolute positioning
+            "M83",       # Relative extruder
+            "G28",       # Home all
+            f"G0 Z{self.z_safe_height} F{self.speed_lower}",
+            "",
+            "; Processing screws",
+            "",
+        ]
+        return lines
+
+    def generate_end_gcode(self):
+        return [
+            "; Finish",
+            f"G0 Z{self.z_safe_height}",
+            "G28 X Y",
+            "M84",
+        ]
+
+    def generate_vibration_reset_gcode(self, duration_s=5, amplitude_mm=2.0, freq_hz=50):
         """
-        Initialisiert den Generator mit Konfiguration.
-        
-        Args:
-            config: Dictionary mit allen Einstellungen (siehe generate_gcode)
+        Vibrate the Y-axis (bed) at ~freq_hz for duration_s seconds.
+        Screws unscrew themselves via gravity + vibration.
+
+        Speed per half-move: amplitude_mm / (1 / (2*freq_hz)) = amplitude * 2 * freq_hz mm/s
+        e.g. 2mm * 2 * 50Hz = 200 mm/s = 12000 mm/min
         """
-        self.config = config
-    
-    def generate_gcode(self, intensity_grid: np.ndarray) -> str:
+        lines = [
+            "; ============================================",
+            "; Vibration Reset",
+            f"; {freq_hz} Hz, amplitude {amplitude_mm} mm, {duration_s} s",
+            "; ============================================",
+            "M302 S0",
+            "G90",
+            f"G0 Z{self.z_safe_height} F{self.speed_lower}",
+            "G28 X Y",
+        ]
+
+        # Park head at center of screw grid, safely above
+        center_x = self.start_x + (self.screw_count_x - 1) * self.screw_spacing / 2
+        center_y = self.start_y + (self.screw_count_y - 1) * self.screw_spacing / 2
+        lines.append(f"G0 X{round(center_x, 1)} Y{round(center_y, 1)} F{self.speed_travel}")
+
+        # Speed: amplitude_mm in half a cycle
+        # half_period = 1 / (2 * freq_hz)  seconds
+        # speed = amplitude_mm / half_period  mm/s  → * 60 for mm/min
+        speed_mmmin = int(amplitude_mm * 2 * freq_hz * 60)
+        speed_mmmin = max(1000, min(speed_mmmin, 20000))
+
+        y_lo = round(center_y - amplitude_mm / 2, 2)
+        y_hi = round(center_y + amplitude_mm / 2, 2)
+
+        n_cycles = int(duration_s * freq_hz)
+        lines.append(f"; {n_cycles} cycles at {speed_mmmin} mm/min")
+        for _ in range(n_cycles):
+            lines.append(f"G0 Y{y_lo} F{speed_mmmin}")
+            lines.append(f"G0 Y{y_hi} F{speed_mmmin}")
+
+        lines += [
+            f"G0 Y{round(center_y, 2)} F{self.speed_travel}",
+            f"G0 Z{self.z_safe_height}",
+            "G28 X Y",
+            "M84",
+        ]
+        return lines
+
+    def screw(self, x, y, reverse_mode):
         """
-        Generiert den kompletten G-Code aus dem Intensitäts-Raster.
-        
-        Args:
-            intensity_grid: 2D numpy array mit Werten 0.0-1.0
-                           0.0 = keine Schraube / flach
-                           1.0 = maximale Tiefe
-        
-        Returns:
-            G-Code als String
+        Generate G-Code lines for one screw.
+        Appends M400 as the LAST command – the 'ok' response from M400
+        signals that the screw is physically finished (used for LED trigger).
         """
         lines = []
-        
-        # Header mit Metadaten und Initialisierung
-        lines.extend(self._generate_header(intensity_grid.shape))
-        
-        # Hauptschleife: Jede Schraube einzeln anfahren und drehen
-        lines.extend(self._generate_screw_commands(intensity_grid))
-        
-        # Footer: Aufräumen und Drucker parken
-        lines.extend(self._generate_footer())
-        
-        return "\n".join(lines)
-    
-    def _generate_header(self, grid_shape: Tuple[int, int]) -> list:
-        """
-        Erzeugt den G-Code Header mit Konfiguration und Initialisierung.
-        
-        Wichtige Befehle:
-        - M302 S0: Erlaubt Extruder-Bewegung ohne Heizen (WICHTIG für Klipper!)
-        - G90: Absolute Positionierung für X/Y/Z
-        - M83: Relative Extruder-Werte (E)
-        - G28: Homing aller Achsen
-        """
-        cfg = self.config
-        rows, cols = grid_shape
-        
-        header = [
-            "; =====================================================",
-            "; Taktiles Bild-Display G-Code",
-            "; =====================================================",
-            f"; Schrauben-Raster: {cols} x {rows} ({cols * rows} Schrauben)",
-            f"; Maximale Tiefe: {cfg['max_screw_depth']:.1f}mm",
-            f"; Schrauben-Pitch: {cfg['screw_pitch']:.2f}mm/Umdrehung",
-            f"; Schrauben-Abstand: {cfg['screw_spacing']:.1f}mm",
-            "; =====================================================",
-            "",
-            "; --- Initialisierung ---",
-            "M302 S0         ; Kalte Extrusion erlauben (WICHTIG!)",
-            "G90             ; Absolute Positionierung (X/Y/Z)",
-            "M83             ; Relative Extrusion (E-Werte)",
-            "G28             ; Homing aller Achsen",
-            f"G1 Z{cfg['z_safe_height']:.1f} F{cfg['speed_travel']} ; Auf Sicherheitshöhe",
-            "",
-            "; --- Schrauben-Programm startet ---",
-            ""
-        ]
-        
-        return header
-    
-    def _generate_screw_commands(self, intensity_grid: np.ndarray) -> list:
-        """
-        Generiert G-Code für alle Schrauben.
-        
-        Ablauf pro Schraube:
-        1. Über Schraube fahren (X/Y)
-        2. Auf Schraubenkopf absenken (Z)
-        3. Optional: Druck aufbauen (Z extra runter)
-        4. Schraube reindrehen (Z + E synchronisiert)
-        5. Zurück auf Sicherheitshöhe
-        
-        Snake-Pattern: Hin und her, um Fahrwege zu minimieren
-        """
-        cfg = self.config
-        rows, cols = intensity_grid.shape
-        total_screws = rows * cols
-        current_screw = 0
-        
-        commands = []
-        
-        for row in range(rows):
-            # Y-Position dieser Zeile
-            pos_y = cfg['start_y'] + (row * cfg['screw_spacing'])
-            
-            # Snake-Pattern: Gerade Zeilen vorwärts, ungerade rückwärts
-            if row % 2 == 0:
-                col_range = range(cols)
-            else:
-                col_range = range(cols - 1, -1, -1)
-            
-            for col in col_range:
-                current_screw += 1
-                intensity = intensity_grid[row, col]  # 0.0 bis 1.0
-                
-                # X-Position dieser Schraube
-                pos_x = cfg['start_x'] + (col * cfg['screw_spacing'])
-                
-                # Wie tief soll diese Schraube? (in mm)
-                screw_depth = intensity * cfg['max_screw_depth']
-                
-                # Nur verarbeiten wenn nennenswerte Tiefe (> 0.1mm)
-                if screw_depth > 0.1:
-                    commands.extend(
-                        self._generate_single_screw(
-                            screw_num=current_screw,
-                            total=total_screws,
-                            x=pos_x,
-                            y=pos_y,
-                            depth=screw_depth
-                        )
-                    )
-        
-        return commands
-    
-    def _generate_single_screw(
-        self,
-        screw_num: int,
-        total: int,
-        x: float,
-        y: float,
-        depth: float
-    ) -> list:
-        """
-        Erzeugt G-Code für eine einzelne Schraube.
-        
-        Args:
-            screw_num: Nummer dieser Schraube (für Kommentare)
-            total: Gesamtanzahl Schrauben
-            x, y: Position der Schraube
-            depth: Gewünschte Schrauben-Tiefe in mm
-            
-        Returns:
-            Liste von G-Code Zeilen
-        """
-        cfg = self.config
-        
-        # Z-Position wo Schraubendreher den Schraubenkopf berührt
-        z_contact = cfg['z_screw_contact']
-        
-        # Z-Position mit Druck (falls konfiguriert)
-        z_pressure = z_contact - cfg['z_pressure_offset']
-        
-        # Finale Z-Position nach dem Schrauben
-        # Schraube wird REIN gedreht, also Z geht RUNTER
-        z_final = z_contact - depth
-        
-        # Berechne Extruder-Drehung
-        # depth / pitch = Anzahl Umdrehungen
-        rotations = depth / cfg['screw_pitch']
-        e_value = rotations * cfg['e_per_rotation']
-        
-        # Invertiere E-Wert falls konfiguriert
-        if cfg['invert_rotation']:
-            e_value = -e_value
-        
-        commands = [
-            f"; Schraube {screw_num}/{total} - Tiefe: {depth:.2f}mm",
-            "",
-            f"G0 X{x:.3f} Y{y:.3f} F{cfg['speed_travel']}  ; Über Schraube fahren",
-            f"G0 Z{z_contact:.3f} F{cfg['speed_lower']}     ; Auf Schraube absenken",
-        ]
-        
-        # Optional: Druck aufbauen vor dem Drehen
-        if cfg['z_pressure_offset'] > 0.01:
-            commands.append(
-                f"G1 Z{z_pressure:.3f} F{cfg['speed_screw']}    ; Druck aufbauen"
-            )
-        
-        # Schraube REINDREHEN: Z runter + E drehen (synchronisiert!)
-        commands.append(
-            f"G1 Z{z_final:.3f} E{e_value:.4f} F{cfg['speed_screw']}  ; Schraube drehen"
+        depth_normalized = float(self.depth_matrix[y, x])
+
+        screw_x = self.start_x + x * self.screw_spacing
+        screw_y = self.start_y + y * self.screw_spacing
+        grid_num = y * self.screw_count_x + x + 1
+
+        if reverse_mode:
+            target_frac = 0.10
+            if depth_normalized <= target_frac:
+                return lines
+
+            reverse_frac = depth_normalized - target_frac
+            reverse_mm = reverse_frac * self.max_screw_depth
+            rotations = reverse_mm / self.screw_pitch
+            e_value = rotations * self.e_per_rotation
+            e_value = abs(e_value) if self.invert_rotation else -abs(e_value)
+
+            current_depth_mm = depth_normalized * self.max_screw_depth
+            z_contact = self.initial_screw_height - current_depth_mm
+            z_pressure = z_contact - self.z_pressure_offset
+            z_end = self.initial_screw_height - (target_frac * self.max_screw_depth)
+
+            lines.append(f"; RESET Screw #{grid_num} - Grid[{y},{x}]")
+            lines.append(f"G0 X{round(screw_x,2)} Y{round(screw_y,2)} F{self.speed_travel}")
+            lines.append(f"G0 Z{round(z_contact,2)} F{self.speed_lower}")
+            if self.z_pressure_offset > 0:
+                lines.append(f"G1 Z{round(z_pressure,2)} F{self.speed_lower}")
+            lines.append(f"G1 Z{round(z_end,2)} E{round(e_value,4)} F{self.speed_screw}")
+            lines.append(f"G0 Z{self.z_safe_height} F{self.speed_lower}")
+        else:
+            if depth_normalized < 0.01:
+                return lines
+
+            target_depth = depth_normalized * self.max_screw_depth
+            rotations = target_depth / self.screw_pitch
+            e_value = rotations * self.e_per_rotation
+            if self.invert_rotation:
+                e_value = -e_value
+
+            z_start = self.initial_screw_height
+            z_pressure = z_start - self.z_pressure_offset
+            z_end = z_start - target_depth
+
+            lines.append(f"; Screw #{grid_num} - Grid[{y},{x}]")
+            lines.append(f"G0 X{round(screw_x,2)} Y{round(screw_y,2)} F{self.speed_travel}")
+            lines.append(f"G0 Z{round(z_start,2)} F{self.speed_lower}")
+            if self.z_pressure_offset > 0:
+                lines.append(f"G1 Z{round(z_pressure,2)} F{self.speed_lower}")
+            lines.append(f"G1 Z{round(z_end,2)} E{round(e_value,4)} F{self.speed_screw}")
+            lines.append(f"G0 Z{self.z_safe_height} F{self.speed_lower}")
+
+        # M400 is the synchronisation point: Marlin sends 'ok' only after all
+        # buffered moves are physically done. The serial layer uses this 'ok'
+        # as the trigger to light up the LED for this screw.
+        lines.append("M400")
+        lines.append("")
+
+        return lines
+
+    def generate_gcode(self, output_path, reverse_mode):
+        """Generate complete G-Code file (used for export / preview)."""
+        all_lines = self.generate_start_gcode()
+        count = 0
+        for y in range(self.screw_count_y):
+            x_range = range(self.screw_count_x) if y % 2 == 0 else range(self.screw_count_x - 1, -1, -1)
+            for x in x_range:
+                screw_lines = self.screw(x, y, reverse_mode)
+                if screw_lines:
+                    count += 1
+                    all_lines.extend(screw_lines)
+
+        all_lines.append(f"; Total screws processed: {count}")
+        all_lines.extend(self.generate_end_gcode())
+        all_lines.append("")
+
+        with open(output_path, 'w') as f:
+            f.write('\n'.join(all_lines) + '\n')
+
+        return output_path
+
+    def get_serpentine_order(self, reverse_mode=False):
+        """Return list of (x, y) tuples in serpentine print order."""
+        order = []
+        for y in range(self.screw_count_y):
+            x_range = range(self.screw_count_x) if y % 2 == 0 else range(self.screw_count_x - 1, -1, -1)
+            for x in x_range:
+                order.append((x, y))
+        return order
+
+    def generate_preview_image(self, output_path):
+        img_array = (self.depth_matrix * 255.0).astype(np.uint8)
+        img = Image.fromarray(img_array, mode='L')
+        # Upscale so each screw pixel fills ~300px / screw_count display pixels.
+        scale = max(1, 300 // max(self.screw_count_x, self.screw_count_y))
+        img = img.resize(
+            (img.width * scale, img.height * scale),
+            Image.NEAREST,  # nearest-neighbour → crisp squares, no blur
         )
-        
-        # Zurück auf Sicherheitshöhe
-        commands.append(
-            f"G0 Z{cfg['z_safe_height']:.3f} F{cfg['speed_lower']}  ; Hochfahren"
-        )
-        commands.append("")
-        
-        return commands
-    
-    def _generate_footer(self) -> list:
-        """
-        Erzeugt G-Code Footer: Drucker parken und Motoren ausschalten.
-        """
-        cfg = self.config
-        
-        footer = [
-            "; --- Programm beendet ---",
-            "",
-            f"G0 Z{cfg['z_safe_height'] + 20:.1f} F{cfg['speed_travel']}  ; Extra hoch",
-            "G28 X0 Y0       ; X/Y parken",
-            "M84             ; Motoren ausschalten",
-            "",
-            "; Fertig!",
-            "; ====================================================="
-        ]
-        
-        return footer
+        img.save(output_path)
+        return output_path
 
 
-def generate_gcode_from_image(
-    image_path: str,
-    output_gcode_path: str,
-    output_preview_path: Optional[str] = None,
-    # Schrauben-Raster
-    screw_count_x: int = 28,
-    screw_count_y: int = 28,
-    screw_spacing: float = 5.0,
-    # Startposition
-    start_x: float = 20.0,
-    start_y: float = 20.0,
-    # Mechanik
-    screw_pitch: float = 1.0,
-    max_screw_depth: float = 10.0,
-    e_per_rotation: float = 1.0,
-    invert_rotation: bool = False,
-    # Z-Höhen
-    z_safe_height: float = 20.0,
-    z_screw_contact: float = 5.0,
-    z_pressure_offset: float = 0.5,
-    # Geschwindigkeiten
-    speed_travel: int = 3000,
-    speed_lower: int = 1500,
-    speed_screw: int = 300,
-    # Bildverarbeitung
-    crop_mode: str = "center",
-    invert_image: bool = True
-) -> Tuple[str, str]:
-    """
-    Hauptfunktion: Generiert G-Code aus einem Bild.
-    
-    Args:
-        image_path: Pfad zum Eingabebild
-        output_gcode_path: Pfad für G-Code Datei
-        output_preview_path: Pfad für Vorschau-Bild (optional)
-        
-        screw_count_x/y: Anzahl Schrauben in X/Y Richtung
-        screw_spacing: Abstand zwischen Schrauben (mm)
-        start_x/y: Position der ersten Schraube (mm)
-        
-        screw_pitch: Gewindesteigung (mm pro Umdrehung)
-        max_screw_depth: Maximale Schrauben-Tiefe (mm)
-        e_per_rotation: Extruder-Einheiten pro Umdrehung
-        invert_rotation: E-Wert invertieren? (für andere Drehrichtung)
-        
-        z_safe_height: Sichere Höhe für Bewegungen (mm)
-        z_screw_contact: Höhe wo Bit Schraube berührt (mm)
-        z_pressure_offset: Extra runter für Druck (mm)
-        
-        speed_travel: Schnelle Bewegung (mm/min)
-        speed_lower: Absenk-Geschwindigkeit (mm/min)
-        speed_screw: Schraub-Geschwindigkeit (mm/min)
-        
-        crop_mode: "center", "stretch" oder "fit"
-        invert_image: True = Schwarz ist tief
-        
-    Returns:
-        Tuple aus (gcode_pfad, preview_pfad)
-    """
-    # Bild verarbeiten
-    crop_mode_enum = CropMode(crop_mode)
-    intensity_grid, preview_img = ImageProcessor.load_and_process_image(
-        image_path=image_path,
-        grid_width=screw_count_x,
-        grid_height=screw_count_y,
-        crop_mode=crop_mode_enum,
-        invert=invert_image
-    )
-    
-    # Vorschau speichern
-    if output_preview_path is None:
-        # Standard: Im gleichen Ordner wie Eingabebild
-        base_name = os.path.splitext(os.path.basename(image_path))[0]
-        output_dir = os.path.dirname(image_path)
-        output_preview_path = os.path.join(output_dir, f"{base_name}_preview.png")
-    
-    ImageProcessor.save_preview_image(preview_img, output_preview_path)
-    
-    # Konfiguration zusammenstellen
-    config = {
-        'screw_spacing': screw_spacing,
-        'start_x': start_x,
-        'start_y': start_y,
-        'screw_pitch': screw_pitch,
-        'max_screw_depth': max_screw_depth,
-        'e_per_rotation': e_per_rotation,
-        'invert_rotation': invert_rotation,
-        'z_safe_height': z_safe_height,
-        'z_screw_contact': z_screw_contact,
-        'z_pressure_offset': z_pressure_offset,
-        'speed_travel': speed_travel,
-        'speed_lower': speed_lower,
-        'speed_screw': speed_screw
-    }
-    
-    # G-Code generieren
-    generator = GCodeGenerator(config)
-    gcode = generator.generate_gcode(intensity_grid)
-    
-    # G-Code speichern
-    with open(output_gcode_path, 'w', encoding='utf-8') as f:
-        f.write(gcode)
-    
-    return output_gcode_path, output_preview_path
-
-
-# Für direktes Ausführen als Script (ohne UI)
 if __name__ == "__main__":
-    print("Dieses Modul ist für die Verwendung mit ui_app.py gedacht.")
-    print("Führe stattdessen 'python ui_app.py' aus.")
+    print("Use ui_app.py for the web interface.")

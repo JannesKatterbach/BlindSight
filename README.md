@@ -1,208 +1,140 @@
-# 🖼️ Taktiles Bild-Display Generator
+# 🖐️ Tactile Image Display – G-Code Generator + Live Print Controller
 
-Dieses Projekt wandelt Bilder in G-Code um, der einen modifizierten 3D-Drucker steuert, um ein **fühlbares Relief** aus Schrauben zu erstellen. Entwickelt für einen Wettbewerb, um blinden Menschen Bilder zugänglich zu machen.
+Converts digital images into tactile screw reliefs on a modified 3D printer.
+Dark pixels → deeper screws → the image becomes touchable.
 
-## 🎯 Konzept
-
-Ein umgebauter Bedslinger-3D-Drucker mit Klipper:
-- **Schrauben-Matrix** auf dem Druckbett (z.B. 28×28 Schrauben)
-- **Extruder-Motor** dreht Schrauben am hinteren Ende
-- **Z-Achse** fährt synchron runter (Pitch-basiert)
-- **Ergebnis:** Schrauben stehen unterschiedlich weit heraus → fühlbares Bild
-
-## 📁 Projekt-Struktur
-
-```
-.
-├── gcode_generator.py   # Kern-Logik: Bildverarbeitung + G-Code
-├── ui_app.py           # Gradio Web-Interface
-├── requirements.txt    # Python Dependencies
-└── README.md          # Diese Datei
-```
-
-## 🚀 Installation
-
-### Voraussetzungen
-- Python 3.8 oder höher
-- pip (Python Package Manager)
-
-### Schritt 1: Repository klonen oder Dateien herunterladen
-
-```bash
-# Falls Git verfügbar:
-git clone <repository-url>
-cd <projekt-ordner>
-
-# Oder: Dateien manuell in einen Ordner kopieren
-```
-
-### Schritt 2: Dependencies installieren
-
-```bash
-pip install -r requirements.txt
-```
-
-Das installiert:
-- `numpy` - Für Bild-Matrizen
-- `Pillow` - Für Bildverarbeitung
-- `gradio` - Für das Web-Interface
-
-## 🎮 Verwendung
-
-### Web-Interface starten
-
-```bash
-python ui_app.py
-```
-
-Das öffnet automatisch einen Browser mit dem Interface auf `http://localhost:7860`
-
-### Workflow
-
-1. **Bild hochladen** (PNG, JPG, etc.)
-2. **Schrauben-Anzahl** einstellen (z.B. 28×28)
-3. **Crop-Modus** wählen:
-   - `center` (Standard): Bild wird zentriert beschnitten
-   - `stretch`: Bild wird gestreckt
-   - `fit`: Bild wird eingepasst mit schwarzen Balken
-4. **"Schwarz = Tief"** aktivieren/deaktivieren
-5. Optional: **Advanced Settings** anpassen (nur beim ersten Mal nötig!)
-6. **"Generate G-Code"** klicken
-7. **G-Code herunterladen** und auf den Drucker laden
-
-## ⚙️ Einstellungen erklärt
-
-### Basis-Einstellungen (häufig geändert)
-
-| Einstellung | Bedeutung | Standard |
-|-------------|-----------|----------|
-| Schrauben X/Y | Anzahl Schrauben in Breite/Tiefe | 28×28 |
-| Crop-Modus | Wie Bild angepasst wird | center |
-| Schwarz = Tief | Invertierung der Höhen | An |
-
-### Advanced Settings (einmalig konfigurieren)
-
-#### 📐 Mechanische Abmessungen
-
-| Einstellung | Bedeutung | Standard |
-|-------------|-----------|----------|
-| Schrauben-Abstand | Abstand zwischen Schrauben-Mitten (mm) | 5.0 |
-| Start X/Y Position | Wo liegt die erste Schraube? (mm) | 20.0 / 20.0 |
-| Schrauben-Pitch | Gewindesteigung (mm/Umdrehung) | 1.0 |
-| Max. Schrauben-Tiefe | Maximale Bewegung (mm) | 10.0 |
-
-#### 🔄 Motor & Rotation
-
-| Einstellung | Bedeutung | Standard |
-|-------------|-----------|----------|
-| E-Einheiten pro Umdrehung | Extruder-Kalibrierung | 1.0 |
-| Drehrichtung invertieren | E-Werte negativ machen | Aus |
-
-#### 📏 Z-Achsen Höhen
-
-| Einstellung | Bedeutung | Standard |
-|-------------|-----------|----------|
-| Sichere Z-Höhe | Höhe für schnelle Bewegungen | 20.0 mm |
-| Z Schraubenkopf-Kontakt | Wo Bit die Schraube berührt | 5.0 mm |
-| Z Druck-Offset | Extra Druck auf TPU-Federung | 0.5 mm |
-
-#### ⚡ Geschwindigkeiten
-
-| Einstellung | Bedeutung | Standard |
-|-------------|-----------|----------|
-| Verfahrgeschwindigkeit | Schnelle XY-Bewegungen | 3000 mm/min |
-| Absenkgeschwindigkeit | Z-Achse hoch/runter | 1500 mm/min |
-| Schraubgeschwindigkeit | Langsam für Kraft | 300 mm/min |
-
-## 🔧 Technische Details
-
-### G-Code Ablauf pro Schraube
-
-1. **Positionieren:** `G0 X... Y...` - Über Schraube fahren
-2. **Absenken:** `G0 Z...` - Auf Schraubenkopf
-3. **Druck aufbauen:** `G1 Z...` - Optional, für TPU-Federung
-4. **Schrauben:** `G1 Z... E...` - Synchronisiert Z + Extruder
-5. **Hochfahren:** `G0 Z...` - Zurück auf Sicherheitshöhe
-
-### Wichtige G-Code Befehle
-
-```gcode
-M302 S0     ; WICHTIG: Erlaubt Extruder ohne Heizen (Klipper)
-G90         ; Absolute Positionierung (X/Y/Z)
-M83         ; Relative Extrusion (E-Werte)
-G28         ; Homing
-```
-
-### Snake-Pattern
-
-Um Fahrwege zu minimieren, fährt der Drucker im Schlangenlinien-Muster:
-```
-Zeile 0: → → → →
-Zeile 1: ← ← ← ←
-Zeile 2: → → → →
-```
-
-## 🐛 Troubleshooting
-
-### Problem: Extruder dreht nicht
-
-**Lösung:** Überprüfe ob `M302 S0` im G-Code Header steht. Ohne diesen Befehl blockiert Klipper Extruder-Bewegungen ohne Heizen.
-
-### Problem: Schrauben werden nicht tief genug gedreht
-
-**Lösungen:**
-1. Erhöhe `Maximale Schrauben-Tiefe`
-2. Reduziere `Schrauben-Pitch` (falls Pitch falsch kalibriert)
-3. Aktiviere `Drehrichtung invertieren` (falls Motor falsch herum dreht)
-
-### Problem: Bit trifft Schraubenkopf nicht
-
-**Lösungen:**
-1. Passe `Z Schraubenkopf-Kontakt` an
-2. Überprüfe `Start X/Y Position` und `Schrauben-Abstand`
-
-### Problem: Bild ist unleserlich
-
-**Tipps:**
-1. Verwende **einfache Bilder** mit hohem Kontrast
-2. Probiere verschiedene **Crop-Modi**
-3. Teste mit **mehr Schrauben** (höhere Auflösung)
-4. Vorher in Bildbearbeitung vereinfachen (hoher Kontrast, dicke Linien)
-
-## 📊 Beispiel-Dimensionen
-
-Bei 28×28 Schrauben mit 5mm Abstand:
-- **Breite:** (28-1) × 5 = 135 mm
-- **Höhe:** (28-1) × 5 = 135 mm
-- **Gesamt-Fläche:** ~13.5 × 13.5 cm
-
-## 💡 Tipps für beste Ergebnisse
-
-1. **Beginne klein:** Teste erst mit 5×5 oder 10×10 Schrauben
-2. **Einfache Motive:** Gesichter, Icons, geometrische Formen
-3. **Hoher Kontrast:** Schwarz-Weiß Bilder funktionieren am besten
-4. **Bildbearbeitung:** Vorher Kontrast erhöhen, Details vereinfachen
-5. **Kalibrierung:** Messe Pitch und Z-Höhen genau aus
-
-## 🔐 Sicherheit
-
-- **Immer beaufsichtigen:** Nie Drucker unbeaufsichtigt laufen lassen
-- **Geschwindigkeiten testen:** Beginne mit niedrigen Werten
-- **Endstops prüfen:** Stelle sicher dass Homing funktioniert
-- **Notaus bereit:** Wisse wo der Emergency Stop ist
-
-## 📝 Lizenz
-
-Dieses Projekt wurde für einen Wettbewerb entwickelt. Bei Verwendung bitte erwähnen.
-
-## 🤝 Beitragen
-
-Verbesserungsvorschläge und Bug-Reports sind willkommen!
-
-## 📞 Support
-
-Bei Fragen oder Problemen, siehe **Troubleshooting** Sektion oder kontaktiere den Entwickler.
+LEDs per screw light up in the image's original color as each screw finishes.
 
 ---
 
-**Viel Erfolg mit dem Projekt! 🎉**
+## Architecture
+
+```
+┌─────────────────────────────────────────┐
+│          Raspberry Pi 3B+               │
+│                                         │
+│  ┌───────────┐    ┌──────────────────┐  │
+│  │ Gradio UI │    │  gcode_generator │  │
+│  │ :7860     │───▶│  + depth matrix  │  │
+│  └───────────┘    │  + color matrix  │  │
+│        │          └──────────────────┘  │
+│        │                  │             │
+│  ┌─────▼──────┐    ┌──────▼─────────┐  │
+│  │ BLE        │    │ printer_serial  │  │
+│  │ Controller │    │ (pyserial)      │  │
+│  └─────┬──────┘    └──────┬─────────┘  │
+│        │                  │             │
+└────────┼──────────────────┼─────────────┘
+         │ BLE              │ USB Serial
+         ▼                  ▼
+    ┌─────────┐      ┌─────────────┐
+    │ ESP32   │      │ Anycubic    │
+    │ + LEDs  │      │ Kobra Max   │
+    └─────────┘      └─────────────┘
+```
+
+## How It Works
+
+1. Upload or draw an image in the web UI
+2. Depth matrix (grayscale) → controls screw depth
+3. Color matrix (RGB) → controls LED color per screw
+4. Click **PRINT** → Pi sends G-Code live over USB serial (no file needed)
+5. After each screw's `M400` `ok`, the matching LED(s) light up via BLE
+
+### Why M400?
+Marlin sends `ok` immediately when it *receives* a G0/G1 command (buffered).
+`M400` tells Marlin to pause until all buffered moves complete, then sends `ok`.
+This `ok` is the precise moment the screw is physically at its target depth.
+
+---
+
+## Installation
+
+### Raspberry Pi
+
+```bash
+bash setup_pi.sh
+source venv/bin/activate
+python ui_app.py
+```
+
+### ESP32 (Arduino IDE)
+
+1. Install board: **esp32** by Espressif (Boards Manager)
+2. Select board: **ESP32 Dev Module**
+3. Install libraries:
+   - `FastLED` (Daniel Garcia)
+   - `ESP32 BLE Arduino` (bundled with esp32 board package)
+4. Open `esp32/tactile_led_ble/tactile_led_ble.ino`
+5. Adjust `LED_PIN` if needed (default: GPIO 1, see warning below)
+6. Flash to ESP32
+
+> ⚠️ **GPIO 1 = UART0 TX** on the ESP32.
+> This is safe for LED control during normal operation but active during serial
+> flashing. Use GPIO 4, 5, 13, 16 etc. if you need to flash with LEDs attached.
+
+---
+
+## Project Structure
+
+```
+├── gcode_generator.py   # Image processing & G-Code generation
+├── printer_serial.py    # Serial communication with Marlin (pyserial)
+├── ble_controller.py    # BLE client (bleak) → ESP32 LED control
+├── ui_app.py            # Gradio Web UI (network-accessible)
+├── setup_pi.sh          # Pi OS dependency installer
+├── settings.json        # Saved settings (auto-generated)
+├── output/              # Generated G-Code and preview images
+└── esp32/
+    └── tactile_led_ble/
+        └── tactile_led_ble.ino   # ESP32 Arduino firmware
+```
+
+---
+
+## BLE Protocol
+
+| Packet | Bytes | Description |
+|--------|-------|-------------|
+| `CMD_INIT` | `[0x01, total_screws, leds_per_screw]` | Reset ESP32 LED state |
+| `CMD_SET_COLOR` | `[0x02, screw_id, R, G, B]` | Pre-load color (LED stays off) |
+| `CMD_CLEAR` | `[0x03]` | Turn off all LEDs |
+| `CMD_SCREW_DONE` | `[0x04, screw_id, brightness]` | Light up screw |
+| `CMD_BRIGHTNESS` | `[0x05, use_depth, default]` | Configure brightness mode |
+
+## Parameter Reference
+
+| Parameter | Default | Description |
+|---|---|---|
+| Screws X / Y | 7 / 7 | Grid size |
+| Screw Spacing | 18.0 mm | Center-to-center distance |
+| Start X / Y | 294.0 / 265.0 mm | First screw position on bed |
+| Screw Pitch | 5.0 mm/rotation | Linear travel per rotation |
+| Max Depth | 20.0 mm | Maximum screw travel |
+| E per Rotation | 7.54 | Extruder units per full rotation |
+| Invert Rotation | Yes | Negate E values |
+| Safe Z Height | 80.0 mm | Clearance between screws |
+| Screw Head Height | 33.0 mm | Z where bit touches head |
+| Z Pressure Offset | 3.0 mm | Extra pressure (TPU spring) |
+| Travel Speed | 5300 mm/min | XY movement |
+| Lowering Speed | 2500 mm/min | Z axis |
+| Screw Speed | 800 mm/min | While rotating |
+| LEDs per Screw | 2 | LEDs to light per screw |
+| LED Brightness = Depth | No | If on: dim LEDs for shallow screws |
+
+## ⚠️ Safety Notes
+
+1. **Keep distance** – printer moves automatically at full speed
+2. **Emergency stop** ready (Klipper/Marlin UI or physical switch)
+3. **Dry run first** – raise `z_safe_height` and verify movement pattern
+4. **Reset mode** leaves screws at ~10% depth – don't modify without understanding mechanics
+
+## TODO
+
+- `tactile.local` mDNS (add `avahi-daemon` + hostnamectl)
+- Klipper migration (if printer is ever reflashed)
+- Multi-color drawing canvas (currently grayscale)
+
+## License
+
+MIT – Use at your own risk.
