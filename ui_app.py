@@ -7,6 +7,7 @@ import gradio as gr
 import numpy as np
 import os
 import json
+import re
 import socket
 import threading
 import logging
@@ -202,7 +203,7 @@ def test_leds(leds_per_screw, screw_count_x, screw_count_y, led_enabled, led_bri
     if not ble.connected:
         return "🔴 BLE not connected"
     if not led_enabled:
-        return "⚫ LEDs deaktiviert"
+        return "⚫ LEDs disabled"
     w = int(screw_count_x)
     h = int(screw_count_y)
     total = w * h
@@ -219,17 +220,17 @@ def led_off():
     if not ble.connected:
         return "🔴 BLE not connected"
     ble.send_clear()
-    return "⚫ LEDs ausgeschaltet"
+    return "⚫ LEDs off"
 
 # ── Print / Reset ─────────────────────────────────────────────────────────────
 
 def _run_print(reverse_mode: bool, leds_per_screw: int, use_depth_brightness: bool,
-               print_target: str = "Drucker & LEDs", led_brightness: int = 50):
+               print_target: str = "Printer & LEDs", led_brightness: int = 50):
     """Background thread: send G-Code and/or trigger LEDs screw-by-screw.
-    print_target: 'Drucker & LEDs' | 'Nur Drucker' | 'Nur LEDs'
+    print_target: 'Printer & LEDs' | 'Printer only' | 'LEDs only'
     """
-    use_printer = print_target in ("Drucker & LEDs", "Nur Drucker")
-    use_leds    = print_target in ("Drucker & LEDs", "Nur LEDs")
+    use_printer = print_target in ("Printer & LEDs", "Printer only")
+    use_leds    = print_target in ("Printer & LEDs", "LEDs only")
 
     state["print_running"] = True
     state["print_log"] = []
@@ -446,6 +447,129 @@ def export_gcode(reverse_mode, *params):
     gen.generate_gcode(path, reverse_mode)
     return path, f"✓ Exported: {os.path.basename(path)}"
 
+# ── Pixel-art library ─────────────────────────────────────────────────────────
+
+LIBRARY_DIR = os.path.join(OUTPUT_DIR, "library")
+
+def list_library_sizes() -> list:
+    if not os.path.exists(LIBRARY_DIR):
+        return []
+    sizes = [d for d in os.listdir(LIBRARY_DIR)
+             if os.path.isdir(os.path.join(LIBRARY_DIR, d)) and 'x' in d]
+    return sorted(sizes, key=lambda x: int(x.split('x')[0]))
+
+def _load_preset_names(size: str) -> list:
+    if not size:
+        return []
+    d = os.path.join(LIBRARY_DIR, size)
+    if not os.path.exists(d):
+        return []
+    names = []
+    for f in sorted(os.listdir(d)):
+        if not f.endswith('.json'):
+            continue
+        try:
+            with open(os.path.join(d, f)) as fp:
+                data = json.load(fp)
+            names.append(data.get('name', f[:-5]))
+        except Exception:
+            names.append(f[:-5])
+    return names
+
+def list_size_presets(size: str):
+    names = _load_preset_names(size)
+    return gr.update(choices=names, value=names[0] if names else None)
+
+def load_library_preset(size: str, preset_name: str):
+    if not size or not preset_name:
+        return "", "No preset selected"
+    d = os.path.join(LIBRARY_DIR, size)
+    if not os.path.exists(d):
+        return "", f"❌ Folder not found: {size}"
+    for f in sorted(os.listdir(d)):
+        if not f.endswith('.json'):
+            continue
+        try:
+            with open(os.path.join(d, f)) as fp:
+                data = json.load(fp)
+            if data.get('name') == preset_name:
+                return json.dumps(data), f"✓ Loaded: {preset_name} ({size})"
+        except Exception:
+            continue
+    return "", f"❌ Not found: {preset_name}"
+
+def get_library_gallery(size: str):
+    """Return list of (PIL thumbnail, caption) for gr.Gallery."""
+    if not size:
+        return []
+    d = os.path.join(LIBRARY_DIR, size)
+    if not os.path.exists(d):
+        return []
+    items = []
+    for f in sorted(os.listdir(d)):
+        if not f.endswith('.json'):
+            continue
+        try:
+            with open(os.path.join(d, f)) as fp:
+                data = json.load(fp)
+            w, h = data['width'], data['height']
+            small = Image.new('RGB', (w, h))
+            for i, rgb in enumerate(data['pixels']):
+                small.putpixel((i % w, i // w), tuple(rgb))
+            thumb = small.resize((84, 84), Image.NEAREST)
+            items.append((thumb, data.get('name', f[:-5])))
+        except Exception:
+            continue
+    return items
+
+def load_and_apply_preset(size: str, preset_name: str):
+    """Load preset, process it server-side, return (json_str, preview_path, status)."""
+    json_str, msg = load_library_preset(size, preset_name)
+    if not json_str:
+        return "", None, msg
+    try:
+        data = json.loads(json_str)
+        w, h = data['width'], data['height']
+        img = Image.new('RGB', (w, h))
+        for i, rgb in enumerate(data['pixels']):
+            img.putpixel((i % w, i // w), tuple(rgb))
+        gen.process_drawn_image(img)
+        preview_path = os.path.join(OUTPUT_DIR, "preview.png")
+        gen.generate_preview_image(preview_path)
+        return json_str, preview_path, f"✓ {preset_name} ({size}) – ready to print"
+    except Exception as exc:
+        return json_str, None, f"✓ Loaded {preset_name} (preview error: {exc})"
+
+def on_gallery_select(evt: gr.SelectData, size: str):
+    names = _load_preset_names(size)
+    if evt.index >= len(names):
+        return "", None, f"❌ Index {evt.index} out of range"
+    return load_and_apply_preset(size, names[evt.index])
+
+def save_to_library(canvas_data: str, size: str, name: str):
+    current = get_library_gallery(size) if size else []
+    if not canvas_data or not size or not name or not name.strip():
+        return current, "❌ Missing canvas data, size, or name"
+    name = name.strip()
+    try:
+        w, h = [int(x) for x in size.split('x')]
+    except Exception:
+        return current, f"❌ Invalid size: {size}"
+    try:
+        _header, payload = canvas_data.split(",", 1)
+        img = Image.open(BytesIO(base64.b64decode(payload))).convert("RGB")
+        img = img.resize((w, h), Image.NEAREST)
+        pixels = [[img.getpixel((x, y))[0], img.getpixel((x, y))[1], img.getpixel((x, y))[2]]
+                  for y in range(h) for x in range(w)]
+    except Exception as exc:
+        return current, f"❌ Error processing canvas: {exc}"
+    os.makedirs(os.path.join(LIBRARY_DIR, size), exist_ok=True)
+    slug = re.sub(r'[^a-z0-9_]', '', name.lower().replace(' ', '_')) or "preset"
+    path = os.path.join(LIBRARY_DIR, size, f"{slug}.json")
+    with open(path, 'w') as f:
+        json.dump({"name": name, "width": w, "height": h, "pixels": pixels}, f, separators=(',', ':'))
+    return get_library_gallery(size), f"✓ Saved: {name} ({size})"
+
 # ── Gradio UI ─────────────────────────────────────────────────────────────────
 
 CSS = """
@@ -459,9 +583,9 @@ footer { display: none !important; }
 /* ── Drawing canvas (zinc/cyan – matches Gradio theme) ── */
 #tac-wrap { display:inline-flex; flex-direction:column; gap:8px; padding:12px;
   background:#18181b; border:1px solid #3f3f46; border-radius:8px; max-width:100%; }
-#tac-cv { display:block; width:300px; height:300px;
+#tac-cv { display:block; width:300px; height:300px; box-sizing:border-box;
   image-rendering:pixelated; image-rendering:crisp-edges; image-rendering:-moz-crisp-edges;
-  border:2px solid #3f3f46; cursor:none; touch-action:none; background:white; }
+  border:2px solid #3f3f46; cursor:crosshair; touch-action:none; background:white; }
 .tac-row { display:flex; align-items:center; gap:8px; }
 .tac-btn { padding:4px 12px; font-size:12px; border-radius:4px; border:1px solid #3f3f46;
   cursor:pointer; background:#27272a; color:#d4d4d8; user-select:none; }
@@ -494,7 +618,8 @@ _CANVAS_INIT_JS = """
         var bd = document.getElementById('tac-bd');
         var be = document.getElementById('tac-be');
         var bc = document.getElementById('tac-bc');
-        if (!sl || !sv || !cl || !pv || !cr || !bd || !be || !bc) return;
+        var bp = document.getElementById('tac-bp');
+        if (!sl || !sv || !cl || !pv || !cr || !bd || !be || !bc || !bp) return;
         cv._ti = true;
         if (_obs) { _obs.disconnect(); _obs = null; }
 
@@ -538,6 +663,7 @@ _CANVAS_INIT_JS = """
         }
 
         function moveCur(e) {
+            if (mode === 'pick') { cr.style.display = 'none'; return; }
             var r   = cv.getBoundingClientRect();
             var ppx = r.width / cv.width;          // display px per canvas pixel
             var sz  = +sl.value;
@@ -566,7 +692,20 @@ _CANVAS_INIT_JS = """
             }
         }
 
-        cv.addEventListener('mousedown',  function(e) { dn = true;  var p = gpos(e); paint(p[0],p[1]); e.preventDefault(); });
+        function pickColor(x, y) {
+            var d = dc.getImageData(x, y, 1, 1).data;
+            var hex = '#' + [d[0],d[1],d[2]].map(function(v){ return ('0'+v.toString(16)).slice(-2); }).join('');
+            cl.value = hex;
+            document.querySelectorAll('#tac-wrap .tac-sw').forEach(function(s){ s.classList.remove('active'); });
+            updPrev();
+            setMode('draw');
+        }
+
+        cv.addEventListener('mousedown',  function(e) {
+            var p = gpos(e);
+            if (mode === 'pick') { pickColor(p[0], p[1]); e.preventDefault(); return; }
+            dn = true; paint(p[0], p[1]); e.preventDefault();
+        });
         cv.addEventListener('mousemove',  function(e) { moveCur(e); if (dn) { var p = gpos(e); paint(p[0],p[1]); } });
         function syncCanvas() {
             var ta = document.querySelector('#tac-canvas-data textarea');
@@ -577,7 +716,11 @@ _CANVAS_INIT_JS = """
         }
         cv.addEventListener('mouseup',    function()  { dn = false; syncCanvas(); });
         cv.addEventListener('mouseleave', function()  { dn = false; cr.style.display = 'none'; });
-        cv.addEventListener('touchstart', function(e) { dn = true;  var p = gpos(e); paint(p[0],p[1]); e.preventDefault(); }, {passive:false});
+        cv.addEventListener('touchstart', function(e) {
+            var p = gpos(e);
+            if (mode === 'pick') { pickColor(p[0], p[1]); e.preventDefault(); return; }
+            dn = true; paint(p[0], p[1]); e.preventDefault();
+        }, {passive:false});
         cv.addEventListener('touchmove',  function(e) { if (dn) { var p = gpos(e); paint(p[0],p[1]); } e.preventDefault(); }, {passive:false});
         cv.addEventListener('touchend',   function()  { dn = false; syncCanvas(); });
 
@@ -588,10 +731,13 @@ _CANVAS_INIT_JS = """
             mode = m;
             bd.className = m === 'draw'  ? 'tac-btn on' : 'tac-btn';
             be.className = m === 'erase' ? 'tac-btn er' : 'tac-btn';
+            bp.className = m === 'pick'  ? 'tac-btn on' : 'tac-btn';
+            if (m !== 'pick') cr.style.display = 'none';
             updPrev();
         }
         bd.addEventListener('click', function() { setMode('draw');  });
         be.addEventListener('click', function() { setMode('erase'); });
+        bp.addEventListener('click', function() { setMode('pick');  });
         bc.addEventListener('click', function() { dc.fillStyle = '#fff'; dc.fillRect(0, 0, cv.width, cv.height); });
 
         // Colour swatches
@@ -614,6 +760,40 @@ _CANVAS_INIT_JS = """
         updPrev();
         console.log('[TacDraw] ready', cv.width + 'x' + cv.height, 'preview scale', pscale);
     }
+
+    // ── Preset loader (polling – Gradio doesn't fire native input/change events) ──
+    var _lastLoadVal = '';
+    function checkAndApplyPreset() {
+        var ld = document.querySelector('#tac-load-data textarea');
+        if (!ld || !ld.value || ld.value === _lastLoadVal) return;
+        _lastLoadVal = ld.value;
+        try {
+            var d = JSON.parse(ld.value);
+            if (!d.pixels || !d.width || !d.height) return;
+            var cv = document.getElementById('tac-cv');
+            if (!cv) return;
+            cv.width = d.width; cv.height = d.height;
+            var dc = cv.getContext('2d');
+            var img = dc.createImageData(d.width, d.height);
+            for (var i = 0; i < d.pixels.length; i++) {
+                var p = d.pixels[i];
+                img.data[i*4]=p[0]; img.data[i*4+1]=p[1];
+                img.data[i*4+2]=p[2]; img.data[i*4+3]=255;
+            }
+            dc.putImageData(img, 0, 0);
+            var sl = document.getElementById('tac-sl');
+            if (sl) { sl.max = Math.max(d.width, d.height); if (+sl.value > +sl.max) sl.value = 1; }
+            var pv = document.getElementById('tac-prev');
+            if (pv) {
+                var ps = Math.max(2, Math.floor(56 / Math.max(d.width, d.height)));
+                pv.width = Math.max(d.width, d.height); pv.height = Math.max(d.width, d.height);
+                pv.style.width  = (Math.max(d.width, d.height) * ps) + 'px';
+                pv.style.height = (Math.max(d.width, d.height) * ps) + 'px';
+            }
+            console.log('[TacDraw] preset applied', d.width + 'x' + d.height);
+        } catch(e) { console.error('[TacDraw] preset error', e); }
+    }
+    setInterval(checkAndApplyPreset, 120);
 
     _obs = new MutationObserver(function() { initCanvas(); });
     _obs.observe(document.body, {childList: true, subtree: true});
@@ -661,6 +841,7 @@ def build_ui(s: dict):
   <div class="tac-row">
     <button class="tac-btn on" id="tac-bd">&#9998; Draw</button>
     <button class="tac-btn"    id="tac-be">&#9633; Erase</button>
+    <button class="tac-btn"    id="tac-bp">&#9676; Pick</button>
     <button class="tac-btn"    id="tac-bc"
       style="margin-left:auto;border-color:#52525b">&#10005; Clear</button>
   </div>
@@ -693,25 +874,62 @@ def build_ui(s: dict):
         # ── Tabs ────────────────────────────────────────────────────────────
         with gr.Tabs():
 
-            # ── 1. Image Input ───────────────────────────────────────────
+            # ── 1. Image Upload ──────────────────────────────────────────
             with gr.Tab("📷 Image"):
+                upload_img = gr.Image(
+                    label="Upload Image",
+                    type="filepath",
+                    sources=["upload"],
+                )
+                btn_process_upload = gr.Button("⚙ Process Upload", variant="primary")
                 with gr.Row():
-                    with gr.Column():
-                        upload_img = gr.Image(
-                            label="Upload Image",
-                            type="filepath",
-                            sources=["upload"],
-                        )
-                        btn_process_upload = gr.Button("⚙ Process Upload", variant="primary")
-                    with gr.Column():
-                        gr.HTML(_draw_canvas_html)
-                        btn_process_draw = gr.Button("⚙ Process Drawing", variant="primary")
+                    preview_img_upload = gr.Image(label="Preview", interactive=False, height=320)
+                    img_status_upload = gr.Textbox(label="Status", lines=1)
+
+            # ── 2. Draw ──────────────────────────────────────────────────
+            with gr.Tab("✏ Draw"):
+                gr.HTML(_draw_canvas_html)
+                btn_process_draw = gr.Button("⚙ Process Drawing", variant="primary")
+                with gr.Row():
+                    preview_img_draw = gr.Image(label="Preview", interactive=False, height=320)
+                    img_status_draw = gr.Textbox(label="Status", lines=1)
+
+                gr.Markdown("---")
+                gr.Markdown("### 📚 Pixel-Art Library")
+
+                _lib_sizes  = list_library_sizes()
+                _def_lib_sz = f"{s['screw_count_x']}x{s['screw_count_y']}"
+                if _def_lib_sz not in _lib_sizes:
+                    _def_lib_sz = _lib_sizes[0] if _lib_sizes else None
 
                 with gr.Row():
-                    preview_img = gr.Image(label="Depth Preview", interactive=False, height=320)
-                    img_status = gr.Textbox(label="Status", lines=1)
+                    lib_size_dd = gr.Dropdown(
+                        label="Grid Size",
+                        choices=_lib_sizes,
+                        value=_def_lib_sz,
+                        interactive=True,
+                        scale=1,
+                    )
+                    lib_save_name = gr.Textbox(
+                        label="Name (to save)",
+                        placeholder="My Drawing",
+                        scale=2,
+                    )
+                    btn_lib_save = gr.Button("💾 Save", variant="secondary", scale=1)
+                    btn_lib_refresh = gr.Button("🔄 Refresh", variant="secondary", scale=1)
 
-            # ── 2. Print / Control ───────────────────────────────────────
+                lib_gallery = gr.Gallery(
+                    label="📂 Load Preset – click a thumbnail",
+                    value=get_library_gallery(_def_lib_sz) if _def_lib_sz else [],
+                    columns=5,
+                    height=420,
+                    object_fit="contain",
+                    allow_preview=False,
+                    interactive=False,
+                )
+                lib_status = gr.Textbox(label="", lines=1)
+
+            # ── 3. Print / Control ───────────────────────────────────────
             with gr.Tab("▶ Print"):
                 gr.Markdown("### Print Controls")
                 with gr.Row():
@@ -727,9 +945,9 @@ def build_ui(s: dict):
                             info="OFF = always full brightness (recommended)",
                         )
                         print_target_ctrl = gr.Radio(
-                            choices=["Drucker & LEDs", "Nur Drucker", "Nur LEDs"],
-                            value="Drucker & LEDs",
-                            label="Druckziel",
+                            choices=["Printer & LEDs", "Printer only", "LEDs only"],
+                            value="Printer & LEDs",
+                            label="Print Target",
                         )
                         btn_print = gr.Button("▶ PRINT", variant="primary", size="lg")
                         btn_stop  = gr.Button("⏹ STOP", variant="stop")
@@ -761,7 +979,7 @@ def build_ui(s: dict):
                 btn_stop.click(fn=stop_print, outputs=[print_status])
                 btn_refresh_log.click(fn=get_log, outputs=[log_box])
 
-            # ── 3. Serial Settings ───────────────────────────────────────
+            # ── 4. Serial Settings ───────────────────────────────────────
             with gr.Tab("🔌 Serial"):
                 with gr.Row():
                     serial_port = gr.Textbox(
@@ -792,7 +1010,7 @@ def build_ui(s: dict):
                 )
                 btn_disconnect_serial.click(fn=disconnect_serial, outputs=[serial_status_out])
 
-            # ── 4. BLE Settings ──────────────────────────────────────────
+            # ── 5. BLE Settings ──────────────────────────────────────────
             with gr.Tab("📡 BLE"):
                 ble_name = gr.Textbox(
                     label="ESP32 BLE Device Name",
@@ -819,8 +1037,8 @@ def build_ui(s: dict):
                 led_test_status = gr.Textbox(label="", lines=1)
 
                 gr.Markdown("---")
-                gr.Markdown("### ⚫ LEDs ausschalten")
-                btn_led_off = gr.Button("⚫ LEDs sofort ausschalten", variant="stop")
+                gr.Markdown("### ⚫ Turn off LEDs")
+                btn_led_off = gr.Button("⚫ Turn off LEDs now", variant="stop")
 
                 gr.Markdown(
                     """
@@ -834,28 +1052,28 @@ def build_ui(s: dict):
                     """
                 )
 
-            # ── 5. Printer Parameters ────────────────────────────────────
+            # ── 6. Printer Parameters ────────────────────────────────────
             with gr.Tab("⚙ Parameters"):
                 with gr.Row():
-                    sx = gr.Number(label="Screws X", value=s["screw_count_x"])
-                    sy = gr.Number(label="Screws Y", value=s["screw_count_y"])
-                    spacing = gr.Number(label="Spacing (mm)", value=s["screw_spacing"])
+                    sx = gr.Number(label="Screws X", value=s["screw_count_x"], precision=0)
+                    sy = gr.Number(label="Screws Y", value=s["screw_count_y"], precision=0)
+                    spacing = gr.Number(label="Spacing (mm)", value=s["screw_spacing"], precision=None)
                 with gr.Row():
-                    ox = gr.Number(label="Start X (mm)", value=s["start_x"])
-                    oy = gr.Number(label="Start Y (mm)", value=s["start_y"])
+                    ox = gr.Number(label="Start X (mm)", value=s["start_x"], precision=None)
+                    oy = gr.Number(label="Start Y (mm)", value=s["start_y"], precision=None)
                 with gr.Row():
-                    pitch = gr.Number(label="Screw Pitch (mm/rot)", value=s["screw_pitch"])
-                    maxd  = gr.Number(label="Max Depth (mm)", value=s["max_screw_depth"])
-                    erot  = gr.Number(label="E per Rotation", value=s["e_per_rotation"])
+                    pitch = gr.Number(label="Screw Pitch (mm/rot)", value=s["screw_pitch"], precision=None)
+                    maxd  = gr.Number(label="Max Depth (mm)", value=s["max_screw_depth"], precision=None)
+                    erot  = gr.Number(label="E per Rotation", value=s["e_per_rotation"], precision=None)
                     inv_rot = gr.Checkbox(label="Invert Rotation", value=s["invert_rotation"])
                 with gr.Row():
-                    zsafe = gr.Number(label="Safe Z (mm)", value=s["z_safe_height"])
-                    zscrew = gr.Number(label="Screw Head Z (mm)", value=s["initial_screw_height"])
-                    zpres  = gr.Number(label="Z Pressure Offset (mm)", value=s["z_pressure_offset"])
+                    zsafe = gr.Number(label="Safe Z (mm)", value=s["z_safe_height"], precision=None)
+                    zscrew = gr.Number(label="Screw Head Z (mm)", value=s["initial_screw_height"], precision=None)
+                    zpres  = gr.Number(label="Z Pressure Offset (mm)", value=s["z_pressure_offset"], precision=None)
                 with gr.Row():
-                    spd_t = gr.Number(label="Travel Speed", value=s["speed_travel"])
-                    spd_l = gr.Number(label="Lower Speed",  value=s["speed_lower"])
-                    spd_s = gr.Number(label="Screw Speed",  value=s["speed_screw"])
+                    spd_t = gr.Number(label="Travel Speed", value=s["speed_travel"], precision=0)
+                    spd_l = gr.Number(label="Lower Speed",  value=s["speed_lower"], precision=0)
+                    spd_s = gr.Number(label="Screw Speed",  value=s["speed_screw"], precision=0)
                 with gr.Row():
                     crop = gr.Dropdown(
                         label="Crop Mode",
@@ -865,14 +1083,14 @@ def build_ui(s: dict):
                     inv_img = gr.Checkbox(label="Invert Image", value=s["invert_image"])
 
                 gr.Markdown("---")
-                gr.Markdown("### 💡 LED-Einstellungen")
+                gr.Markdown("### 💡 LED Settings")
                 with gr.Row():
                     led_enabled_ctrl = gr.Checkbox(
-                        label="LEDs aktiviert",
+                        label="LEDs enabled",
                         value=s.get("led_enabled", True),
                     )
                     led_brightness_ctrl = gr.Slider(
-                        label="LED Helligkeit (%)",
+                        label="LED Brightness (%)",
                         minimum=0, maximum=100, step=1,
                         value=s.get("led_brightness", 50),
                     )
@@ -954,14 +1172,39 @@ def build_ui(s: dict):
         btn_process_upload.click(
             fn=process_upload,
             inputs=[upload_img] + params_inputs,
-            outputs=[preview_img, upload_img, img_status],
+            outputs=[preview_img_upload, upload_img, img_status_upload],
         )
         _canvas_slot = gr.Textbox(visible=False, value="", elem_id="tac-canvas-data")
         btn_process_draw.click(
             fn=process_draw_canvas,
             inputs=[_canvas_slot],
-            outputs=[preview_img, img_status],
+            outputs=[preview_img_draw, img_status_draw],
             js="(cur) => { var cv = document.getElementById('tac-cv'); return cv ? [cv.toDataURL('image/png')] : [cur]; }",
+        )
+
+        # ── Library wiring ────────────────────────────────────────────────────
+        tac_load_slot = gr.Textbox(visible=False, value="", elem_id="tac-load-data")
+
+        lib_size_dd.change(
+            fn=get_library_gallery,
+            inputs=[lib_size_dd],
+            outputs=[lib_gallery],
+        )
+        lib_gallery.select(
+            fn=on_gallery_select,
+            inputs=[lib_size_dd],
+            outputs=[tac_load_slot, preview_img_draw, img_status_draw],
+        )
+        btn_lib_save.click(
+            fn=save_to_library,
+            inputs=[_canvas_slot, lib_size_dd, lib_save_name],
+            outputs=[lib_gallery, lib_status],
+            js="(cs, sz, nm) => { var cv = document.getElementById('tac-cv'); return cv ? [cv.toDataURL('image/png'), sz, nm] : [cs, sz, nm]; }",
+        )
+        btn_lib_refresh.click(
+            fn=get_library_gallery,
+            inputs=[lib_size_dd],
+            outputs=[lib_gallery],
         )
 
     return demo

@@ -326,11 +326,10 @@ class GCodeGenerator:
     def generate_preview_image(self, output_path):
         img_array = (self.depth_matrix * 255.0).astype(np.uint8)
         img = Image.fromarray(img_array, mode='L')
-        # Upscale so each screw pixel fills ~300px / screw_count display pixels.
         scale = max(1, 300 // max(self.screw_count_x, self.screw_count_y))
         img = img.resize(
             (img.width * scale, img.height * scale),
-            Image.NEAREST,  # nearest-neighbour → crisp squares, no blur
+            Image.NEAREST,
         )
         img.save(output_path)
         return output_path
